@@ -17,7 +17,7 @@ Smarch python script uses following additional package: pycosat
 
 ## How to run
 ```python
-python3 smarch_opt.py -c <constfile> -o <outputdir> -p <processes> -q | <dimacsfile> <samplecount>
+python3 smarch_opt.py -c <constfile> -o <outputdir> -p <processes> -q -a | <dimacsfile> <samplecount>
 ```
 * dimacsfile: Location of the dimacs file.
 * samplecount: Number of samples to create.
@@ -25,6 +25,7 @@ python3 smarch_opt.py -c <constfile> -o <outputdir> -p <processes> -q | <dimacsf
 * outputdir: Directory to create the output files. (default: (dimacs location)/smarch) 
 * processes: Number of processes to sample in parallel
 * -q: Quiet mode
+* -a: Simplify the formula with [Arjun](https://github.com/meelgroup/arjun) before sampling, and extend the samples to the original variables with the definitions it finds. Needs a version of Arjun that has `--defs`. Set its location with `ARJUN=<path>` in `links.txt` (default: `arjun/build/arjun`).
 
 ## Output
 On the specified outputdir, .samples file lists the samples.
