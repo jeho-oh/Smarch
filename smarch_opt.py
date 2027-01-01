@@ -4,6 +4,7 @@ Smarch_opt - parallelized random sampling of propositional formula solutions
 
 
 import random
+import subprocess
 from subprocess import getoutput
 import pycosat
 import os
@@ -19,6 +20,7 @@ import multiprocessing
 srcdir = os.path.dirname(os.path.abspath(__file__))
 SHARPSAT = srcdir + '/sharpSAT/build/Release/sharpSAT'
 MARCH = srcdir + '/CnC/march_cu/march_cu'
+ARJUN = srcdir + '/arjun/build/arjun'
 
 DEBUG = False
 
@@ -158,6 +160,69 @@ def count(dimacs_, constraints_):
     return res
 
 
+class ArjunDefs:
+    """the formula simplified by Arjun, and how to extend its solutions to the original variables"""
+
+    def __init__(self, vcount_, clauses_, wdir_):
+        _dimacsfile = wdir_ + '/arjun_in.dimacs'
+        _simpfile = wdir_ + '/arjun_out.dimacs'
+        _defsfile = wdir_ + '/arjun.defs'
+
+        gen_dimacs(vcount_, clauses_, [], _dimacsfile)
+        res = subprocess.run([ARJUN, '--verb', '0', '--defs', _defsfile, _dimacsfile, _simpfile],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        if res.returncode == 20:
+            print("formula invalid")
+            exit(1)
+        if res.returncode != 0:
+            print("ERROR: Arjun failed: " + res.stdout)
+            exit(1)
+
+        self.clauses = list()
+        with open(_simpfile) as sf:
+            for _line in sf:
+                if _line.startswith('p'):
+                    self.vcount = _line.split()[2]
+                elif not _line.startswith('c') and _line.strip() != '':
+                    self.clauses.append(list(map(int, _line.split()[:-1])))
+
+        self.defs = list()
+        self.free = list()
+        with open(_defsfile) as df:
+            self.orig_vcount = int(df.readline().split()[2])
+            for _line in df:
+                _def = _line.split()
+                _def[1:] = map(int, _def[1:])
+                if _def[0] == 'f':
+                    self.free.append(_def[1])
+                elif _def[0] in ('n', 'a', 'd', 't'):
+                    self.defs.append(_def)
+                else:
+                    print("ERROR: unexpected definition: " + _line)
+                    exit(1)
+
+    def extend(self, solution_, free_number_):
+        """solution_ is for the simplified formula, free_number_ selects the values of the free variables"""
+        _new = [False] * (int(self.vcount) + 1)
+        for _v in solution_:
+            _new[abs(_v)] = _v > 0
+
+        _vals = dict()
+        for _v in self.free:
+            _vals[_v] = free_number_ % 2 == 1
+            free_number_ //= 2
+
+        for _def in self.defs:
+            if _def[0] == 'n':
+                _vals[_def[1]] = _new[abs(_def[2])] == (_def[2] > 0)
+            elif _def[0] == 't':
+                _vals[_def[1]] = True
+            else:  # equal to a literal, or to the AND of two
+                _vals[_def[1]] = all(_vals[abs(_l)] == (_l > 0) for _l in _def[2:])
+
+        return [_v if _vals[_v] else -_v for _v in range(1, self.orig_vcount + 1)]
+
+
 # partition space by cubes and count number of solutions for each cube
 def count_cc(assigned_, vcount_, clauses_, wdir_, processes_):
     """ count the number of solutions with cube and conquer """
@@ -167,6 +232,10 @@ def count_cc(assigned_, vcount_, clauses_, wdir_, processes_):
     _freevar = list()
     _dimacsfile = wdir_ + '/dimacs.smarch'
     _cubefile = wdir_ + '/cubes.smarch'
+
+    if len(clauses_) + len(assigned_) == 0:
+        _freevar = [str(i) for i in range(1, int(vcount_) + 1)]
+        return _freevar, _counts, _cubes, 2 ** len(_freevar), True
 
     def count_mp(q_, cubes_):
         _sol = list()
@@ -299,7 +368,7 @@ def count_cc(assigned_, vcount_, clauses_, wdir_, processes_):
     return _freevar, _counts, _cubes, _total, _allfree
 
 
-def master(vcount_, clauses_, n_, wdir_, const_=(), threads_=1, quiet_=False):
+def master(vcount_, clauses_, n_, wdir_, const_=(), threads_=1, quiet_=False, arjun_=False):
     """generate random numbers and manage sampling processes"""
 
     # generate n random numbers for sampling
@@ -320,22 +389,30 @@ def master(vcount_, clauses_, n_, wdir_, const_=(), threads_=1, quiet_=False):
 
     clauses_ = clauses_ + const_
 
+    defs = None
+    free_count = 1
+    if arjun_:
+        defs = ArjunDefs(vcount_, clauses_, wdir_)
+        vcount_, clauses_ = defs.vcount, defs.clauses
+        free_count = 2 ** len(defs.free)
+
     if not quiet_:
         print("Counting - ", end='', flush=True)
 
     count_time = time.time()
     ccres = count_cc([], vcount_, clauses_, wdir_, threads_)
+    total = ccres[3] * free_count
 
     if not quiet_:
-        print("Total configurations: " + str(ccres[3]))
+        print("Total configurations: " + str(total))
         print("Counting time: " + str(time.time() - count_time))
 
     # prevent oversampling
-    if ccres[3] < n_:
-        n_ = ccres[3]
+    if total < n_:
+        n_ = total
 
     # generate random numbers
-    rands = get_random(n_, ccres[3])
+    rands = get_random(n_, total)
     rands.sort()
 
     # partition random numbers for each thread
@@ -356,7 +433,7 @@ def master(vcount_, clauses_, n_, wdir_, const_=(), threads_=1, quiet_=False):
         for i in range(0, len(rlist)):
             plist.append(
                 multiprocessing.Process(target=sample,
-                                        args=(q, vcount_, clauses_, rlist[i], wdir_, ccres, quiet_)))
+                                        args=(q, vcount_, clauses_, rlist[i], wdir_, ccres, quiet_, defs)))
 
         # start processes
         for p in plist:
@@ -376,7 +453,7 @@ def master(vcount_, clauses_, n_, wdir_, const_=(), threads_=1, quiet_=False):
     return _samples
 
 
-def sample(q, vcount_, clauses_, rands_, wdir_, ccres_, quiet_=False):
+def sample(q, vcount_, clauses_, rands_, wdir_, ccres_, quiet_=False, defs_=None):
     """sample configurations"""
     # create folder for file IO of this process
     pid = os.getpid()
@@ -547,6 +624,9 @@ def sample(q, vcount_, clauses_, rands_, wdir_, ccres_, quiet_=False):
         # initialize variables
         number = r
         assigned = list()
+        if defs_ is not None:
+            number, free_number = divmod(r - 1, 2 ** len(defs_.free))
+            number += 1
 
         if ccres_[4]:  # all variables free, sampling done
             assigned = assigned + set_freevar(ccres_[0], int(number))
@@ -584,13 +664,15 @@ def sample(q, vcount_, clauses_, rands_, wdir_, ccres_, quiet_=False):
         assigned = list(map(int, assigned))
         aclause = [assigned[i:i+1] for i in range(0, len(assigned))]
         cnf = clauses_ + aclause
-        _sol = pycosat.solve(cnf)
+        _sol = pycosat.solve(cnf) if len(cnf) != 0 else []
 
         if _sol == 'UNSAT':
             print("ERROR: Sample Invalid", flush=True)
             exit(1)
         else:
             # _sample.append(s)
+            if defs_ is not None:
+                _sol = defs_.extend(_sol, free_number)
             q.put(_sol)
 
         if not quiet_:
@@ -635,6 +717,8 @@ if __name__ == "__main__":
                         SHARPSAT = link[1]
                     elif link[0] == "MARCH":
                         MARCH = link[1]
+                    elif link[0] == "ARJUN":
+                        ARJUN = link[1].strip()
 
     # check sharpSAT and march_cu existence
     if not os.path.exists(SHARPSAT):
@@ -645,13 +729,13 @@ if __name__ == "__main__":
 
     # get parameters from console
     try:
-        opts, args = getopt.getopt(sys.argv[1:], "hc:o:p:q", ['help', "cfile=", "odir=", "threads=", 'quiet'])
+        opts, args = getopt.getopt(sys.argv[1:], "hc:o:p:qa", ['help', "cfile=", "odir=", "threads=", 'quiet', 'arjun'])
     except getopt.GetoptError:
-        print('smarch.py -c <constfile> -o <outputdir> -p <threads> -q | <dimacsfile> <samplecount>')
+        print('smarch.py -c <constfile> -o <outputdir> -p <threads> -q -a | <dimacsfile> <samplecount>')
         sys.exit(2)
 
     if len(args) < 2:
-        print('smarch.py -c <constfile> -o <outputdir> -p <threads> -q | <dimacsfile> <samplecount>')
+        print('smarch.py -c <constfile> -o <outputdir> -p <threads> -q -a | <dimacsfile> <samplecount>')
         sys.exit(2)
 
     dimacs = args[0]
@@ -663,13 +747,14 @@ if __name__ == "__main__":
     wdir = os.path.dirname(dimacs) + "/smarch"
     constfile = ''
     quiet = False
+    arjun = False
     out = False
     threads = 1
 
     #  process parameters
     for opt, arg in opts:
         if opt == '-h':
-            print('smarch.py -c <constfile> -o <outputdir> -p <threads> -q | <dimacsfile> <samplecount>')
+            print('smarch.py -c <constfile> -o <outputdir> -p <threads> -q -a | <dimacsfile> <samplecount>')
             sys.exit()
         elif opt in ("-c", "--cfile"):
             constfile = arg
@@ -684,6 +769,8 @@ if __name__ == "__main__":
             threads = int(arg)
         elif opt in ("-q", "--quiet"):
             quiet = True
+        elif opt in ("-a", "--arjun"):
+            arjun = True
         else:
             print("Invalid option: " + opt)
 
@@ -700,7 +787,7 @@ if __name__ == "__main__":
 
     # sample configurations
     start_time = time.time()
-    samples = master(vcount, clauses, n, wdir, const, threads, quiet)
+    samples = master(vcount, clauses, n, wdir, const, threads, quiet, arjun)
     if not quiet:
         print("--- total time: %s seconds ---" % (time.time() - start_time))
 
